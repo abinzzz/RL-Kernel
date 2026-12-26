@@ -120,13 +120,11 @@ def test_requested_state(profile, name, value):
 
 def test_missing_readback(profile):
     """Every operator is needed, unless the caller names the operators."""
-    readbacks = [
-        readback for readback in make_readbacks(profile) if readback.operator != "rms_norm"
-    ]
-    with pytest.raises(ValueError) as error:
+    operators = EDGE_OPERATORS.keys() - {"rms_norm"}
+    readbacks = [readback for readback in make_readbacks(profile) if readback.operator in operators]
+    with pytest.raises(ValueError, match=r"^no readback of \['rms_norm'\]\Z"):
         check_run(profile, readbacks=readbacks)
-    assert str(error.value) == "no readback of ['rms_norm']"
-    check_run(profile, readbacks, operators=EDGE_OPERATORS.keys() - {"rms_norm"})
+    check_run(profile, readbacks, operators=operators)
 
 
 WRONG_SHAPE, WRONG_DTYPE = {"shape": (2048, 4097)}, {"dtype": "bfloat16"}
