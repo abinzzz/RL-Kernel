@@ -9,7 +9,7 @@ for the velocity. Every number is from one L40S, SM89, driver 580.196.07, CUDA 1
 Install VeRL-Omni `6b9b6c274fb8c388b5cd9ac451eb68d563858dba` with the `override-dependencies` of its
 `pyproject.toml`. It pins vLLM-Omni `6039984e397d3b4b28afd4538fa0207594e3ecba` and vLLM 0.33.0. The
 runs used Diffusers 0.43.0, transformers 5.18.0 and PEFT 0.22.0. `ROOT` is the Edge snapshot of
-row 01, `FOLDER` a new directory. One GPU with 16 GiB free is enough.
+row 01, `FOLDER` a new directory.
 
 ```bash
 python -m tools.validation.models.cosmos3_native_runs ROOT FOLDER
@@ -18,10 +18,10 @@ python -m tools.validation.models.cosmos3_layer_calibration run ROOT FOLDER
 python -m tools.validation.models.cosmos3_layer_calibration time ROOT FOLDER
 ```
 
-On another GPU model, take the `*-inputs.safetensors` files from
-[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/f873c81ed2765b7426024898bf221beab157597a)
-and repeat only `run`. It writes `limits.json` for that GPU. Do not record the inputs again: a new
-recording changed the limits of the gradients by up to 44 %.
+On another GPU model, take `*-inputs.safetensors` and `adapter.safetensors` from
+[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/a390b8a73d0230fe5ff16c20b89a4fee1554b322)
+and repeat only `run`. It writes `limits.json` for that GPU. Do not record the inputs again: limits
+of the gradients differed by up to a factor of 2.2 between three recordings.
 
 ## Native runs
 
@@ -47,12 +47,14 @@ that are both nonzero. The largest value of the four prompts:
 The velocity is compared after guidance in relative L2. The log-probability exists for the trained
 steps, three for each prompt.
 
-Each operator of the engine also ran on the values of the trainer at timestep 900, in both guidance
-branches and all layers. All give equal bits, and so do both rotary tables, except:
+Each operator of the engine also ran on the inputs that it has in the trainer, for prompt 0 at
+timestep 900, in both guidance branches and all layers. Both sides calculate the rotary tables in
+BF16, the engine one for the text and one for the image, the trainer one for both. The tables and all
+operators have equal bits, except:
 
 | Operator | Rollout | Trainer | Largest relative L2 |
 | --- | --- | --- | ---: |
-| Time embedder, FP32 | one row for each request | one row for each token | 2.0e-7 |
+| Features and both linears of the time embedder, FP32 | one row for each request | one row for each token | 2.0e-7 |
 | `add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out` with LoRA | factors in BF16 | factors in FP32, one rounding after the sum | 2.8e-4 |
 
 **Aligned.** The engine embeds one row for each token and calculates LoRA as PEFT does, on native
@@ -72,11 +74,11 @@ ratio of medians within one job.
 
 | Arm | Median | Peak memory above the start |
 | --- | ---: | ---: |
-| Rollout step | 56.30 ms | 0.014 GiB |
-| Rollout step, aligned | 62.11 ms, 1.10 × | 0.014 GiB |
-| Rollout step that fills the text cache | 101.01 ms | 0.022 GiB |
-| Forward and backward of one trained step, with gradient checkpointing | 501.17 ms | 0.266 GiB |
-| Optimizer step on the adapter | 4.01 ms | 0.287 GiB |
+| Rollout step | 45.41 ms | 0.014 GiB |
+| Rollout step, aligned | 48.32 ms, 1.06 × | 0.014 GiB |
+| Rollout step that fills the text cache | 80.75 ms | 0.022 GiB |
+| Forward and backward of one trained step, with gradient checkpointing | 424.23 ms | 0.266 GiB |
+| Optimizer step on the adapter | 4.00 ms | 0.287 GiB |
 
 The layer alone, forward and backward, takes 4.0 to 7.2 ms. The value is stable within a process and
 changes between processes, so time a strict layer in the same process as the native one.
@@ -91,7 +93,7 @@ the flash kernel, and FP32, which that kernel does not support, with the memory-
 | Tensors | Relative L2 limits |
 | --- | ---: |
 | 32 boundaries and outputs of the layer | 0.0021 to 0.0135 |
-| 21 gradients | 0.0041 to 0.0613 |
+| 21 gradients | 0.0042 to 0.0508 |
 | Guided velocity, without and with LoRA | 0.1260, 0.1271 |
 
 FP32 runs with the BF16 weight values, layer inputs, rotary table and output gradient. The FP32

@@ -27,6 +27,7 @@ def test_errors():
     assert json.dumps(measure_errors(actual, REFERENCE)) == "[0.5, 1.0]"
     # The squares of these gradients are zero in FP32.
     assert measure_errors(2**-80 * actual, 2**-80 * REFERENCE) == (0.5, 1)
+    assert measure_errors(torch.zeros(9), torch.ones(9)) == (1, 1)
     assert measure_errors(ZEROS, ZEROS) == (0, 0)
     assert measure_errors(actual, ZEROS) == (inf, inf)
     with pytest.raises(ValueError, match=r"^shape \(1,\), reference \(4,\)\Z"):
@@ -42,11 +43,17 @@ def test_maxima():
         assert calibrate(ordered) == ({"x": (0.5, 0.75)}, {})
 
 
-def test_invalid_limit():
+def test_invalid_threshold():
     """Twice a relative error of 0.5 is 1, which is not a limit."""
     wrong = REFERENCE + 0.5
-    runs = [({"x": wrong, "y": ZEROS}, {"x": REFERENCE, "y": ZEROS})]
+    runs = [({"y": ZEROS, "x": wrong}, {"y": ZEROS, "x": REFERENCE})]
     assert calibrate(runs) == ({"y": (0, 0)}, {"x": (0.5, 0.5)})
+
+
+def test_nan_error():
+    runs = [({"x": REFERENCE * torch.nan}, {"x": REFERENCE})]
+    with pytest.raises(ValueError, match=r"^x: the error is not a number\Z"):
+        calibrate(runs)
 
 
 @pytest.mark.parametrize("names", [("x", "y", "x", "x"), ("x", "x", "y", "y")])

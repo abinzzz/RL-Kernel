@@ -4,9 +4,10 @@
 """Limits against native Diffusers, and the attention kernels of a comparison, RFC #1476 row 04."""
 
 from collections.abc import Callable, Iterable, Mapping
+from math import isnan
 
 import torch
-from torch.profiler import profile
+from torch.profiler import ProfilerActivity, profile
 
 Tensors = Mapping[str, torch.Tensor]
 Errors = dict[str, tuple[float, float]]
@@ -38,6 +39,8 @@ def calibrate(runs: Iterable[tuple[Tensors, Tensors]]) -> tuple[Errors, Errors]:
             raise ValueError("the recorded runs have different tensors")
         for name, reference in fp32.items():
             relative, maximum = measure_errors(bf16[name], reference)
+            if isnan(relative):
+                raise ValueError(f"{name}: the error is not a number")
             seen = largest.get(name, (0, 0))
             largest[name] = max(seen[0], relative), max(seen[1], maximum)
     invalid = {name: errors for name, errors in largest.items() if errors[0] >= 0.5}
@@ -47,7 +50,7 @@ def calibrate(runs: Iterable[tuple[Tensors, Tensors]]) -> tuple[Errors, Errors]:
 
 def observe_kernels(run: Callable[[], object]) -> set[str]:
     """The kernels that PyTorch SDPA starts in the forward passes of a run."""
-    with profile() as events:
+    with profile(activities=[ProfilerActivity.CPU]) as events:
         run()
     prefix = "aten::_scaled_dot_product_"
     return {

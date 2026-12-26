@@ -10,6 +10,7 @@ BF16 and in FP32 and writes the limits. ``time`` times the layer. Both need only
 import argparse
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,8 +35,7 @@ LAYER = 14
 LORA_TARGETS = ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]
 TABLES = ("cos_und", "sin_und", "cos_gen", "sin_gen")
 INPUTS = ("und", "gen", *TABLES, "grad_und", "grad_gen")
-# The flash kernel has no FP32.
-KERNELS = {"bfloat16": "flash_attention", "float32": "efficient_attention"}
+ADAPTER = "adapter.safetensors"
 WARMUP_STEPS, TIMED_STEPS = 5, 20
 
 
@@ -44,18 +44,27 @@ def load_trainer(root: Path, dtype: torch.dtype = torch.bfloat16) -> Cosmos3Omni
     return model.cuda().requires_grad_(False)
 
 
-def add_adapter(model: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
+def make_factors(model: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
     """The fixed LoRA adapter: rank 64, scale 1, FP32 factors that are both nonzero."""
-    model.add_adapter(LoraConfig(r=64, lora_alpha=64, target_modules=LORA_TARGETS))
     generator = torch.Generator().manual_seed(1)
     factors = {}
+    for name, module in model.named_modules():
+        if name.endswith(tuple(LORA_TARGETS)):
+            down = torch.randn(64, module.in_features, generator=generator) / 64
+            up = torch.randn(module.out_features, 64, generator=generator) * 1e-3
+            factors |= {f"{name}.lora_A.weight": down, f"{name}.lora_B.weight": up}
+    return factors
+
+
+def add_adapter(model: Cosmos3OmniTransformer, factors: dict[str, torch.Tensor]) -> None:
+    model.add_adapter(LoraConfig(r=64, lora_alpha=64, target_modules=LORA_TARGETS))
     for name, parameter in model.named_parameters():
         if ".lora_" in name:
-            scale = 1e-3 if ".lora_B." in name else 1 / 64
-            value = torch.randn(parameter.shape, generator=generator) * scale
-            parameter.data = value.cuda()
-            factors[name.replace(".default", "")] = value
-    return factors
+            parameter.data = factors[name.replace(".default", "")].cuda()
+
+
+def kernel_names(observed: dict[str, set[str]]) -> dict[str, str]:
+    return {side: " + ".join(sorted(kernels)) for side, kernels in observed.items()}
 
 
 def gpu_names() -> dict[str, str]:
@@ -90,14 +99,14 @@ def trainer_velocity(
 
 
 def step_log_prob(
-    velocity: torch.Tensor, latent: torch.Tensor, following: torch.Tensor, step: int
+    velocity: torch.Tensor, latent: torch.Tensor, next_sample: torch.Tensor, step: int
 ) -> torch.Tensor:
     scheduler, timesteps = make_scheduler()
     return scheduler.sample_previous_step(
         sample=latent,
         model_output=velocity,
         timestep=timesteps[step : step + 1],
-        prev_sample=following,
+        prev_sample=next_sample,
         noise_level=EDGE_T2I["noise_level"],
         sde_type=EDGE_T2I["sde_type"],
     )[1]
@@ -170,14 +179,14 @@ def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step
         recorded.update(zip(INPUTS, (*hidden, *table)))
         return *(value.detach().requires_grad_() for value in hidden), table
 
-    def finish(module: torch.nn.Module, args: tuple, output: tuple) -> None:
+    def on_output(module: torch.nn.Module, args: tuple, output: tuple) -> None:
         outputs.extend(output)
         # The second guidance branch has the negative prompt.
         for hook in hooks:
             hook.remove()
 
     layer = model.layers[LAYER]
-    hooks = layer.register_forward_pre_hook(start), layer.register_forward_hook(finish)
+    hooks = layer.register_forward_pre_hook(start), layer.register_forward_hook(on_output)
     velocity = trainer_velocity(model, latent, make_scheduler()[1][step], prompt)
     log_prob = step_log_prob(velocity, latent, rollout[f"next.{prompt}.{step}"].cuda(), step)
     recorded |= zip(("grad_und", "grad_gen"), torch.autograd.grad(log_prob.sum(), outputs))
@@ -201,32 +210,43 @@ def run_inputs(root: Path, folder: Path) -> None:
     """Everything the limits need, in BF16 and in FP32."""
     paths = sorted(folder.glob("*-inputs.safetensors"))
     timesteps = make_scheduler()[1]
-    results: dict[tuple[Path, str], dict[str, torch.Tensor]] = {}
+    results: dict[tuple[Path, str], dict[str, torch.Tensor]] = defaultdict(dict)
+    attention: dict[str, dict[str, str]] = {}
     for dtype in ("bfloat16", "float32"):
         model = load_trainer(root, getattr(torch, dtype))
-        layer = model.layers[LAYER]
-        observed = observe_kernels(lambda: differentiate(layer, load_file(paths[0])))
-        check_kernels(KERNELS, {dtype: observed})
-        for path in paths:
+
+        def run_layer(path: Path) -> None:
+            layer = model.layers[LAYER]
             with record_boundaries(layer) as tensors:
                 tensors |= differentiate(layer, load_file(path))
-            results[path, dtype] = {name: value.detach().cpu() for name, value in tensors.items()}
-        for arm in ("base", "lora"):
-            if arm == "lora":
-                add_adapter(model)
-            for path in paths:
-                inputs = load_file(path)
-                timestep, prompt = timesteps[inputs["step"]], int(inputs["prompt"])
-                with torch.no_grad():
-                    velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
-                results[path, dtype][f"velocity.{arm}"] = velocity.cpu()
-        del model
+            results[path, dtype] |= {name: value.detach().cpu() for name, value in tensors.items()}
+
+        def run_velocity(path: Path, arm: str) -> None:
+            inputs = load_file(path)
+            timestep, prompt = timesteps[inputs["step"]], int(inputs["prompt"])
+            with torch.no_grad():
+                velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
+            results[path, dtype][f"velocity.{arm}"] = velocity.cpu()
+
+        observed = [
+            {
+                "layer": observe_kernels(lambda: run_layer(path)),
+                "velocity.base": observe_kernels(lambda: run_velocity(path, "base")),
+            }
+            for path in paths
+        ]
+        add_adapter(model, load_file(folder / ADAPTER))
+        for path, kernels in zip(paths, observed):
+            kernels["velocity.lora"] = observe_kernels(lambda: run_velocity(path, "lora"))
+        attention[dtype] = kernel_names(observed[0])
+        for kernels in observed:
+            check_kernels(attention[dtype], kernels)
     for (path, dtype), tensors in results.items():
         contiguous = {name: value.contiguous() for name, value in tensors.items()}
         save_file(contiguous, folder / path.name.replace("inputs", dtype))
     pairs = ((results[path, "bfloat16"], results[path, "float32"]) for path in paths)
     limits, invalid = calibrate(pairs)
-    report = {**gpu_names(), "attention": KERNELS, "invalid": invalid}
+    report = {**gpu_names(), "attention": attention, "invalid": invalid}
     lines = [f'  "{name}": {json.dumps(value, allow_nan=False)}' for name, value in report.items()]
     entries = [f'    "{name}": {json.dumps(limit)}' for name, limit in sorted(limits.items())]
     lines.append('  "limits": {\n' + ",\n".join(entries) + "\n  }")

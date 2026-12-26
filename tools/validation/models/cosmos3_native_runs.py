@@ -36,12 +36,15 @@ from rl_engine.models.cosmos3.checkpoint_identity import EDGE_T2I, verify_snapsh
 from rl_engine.models.cosmos3.native_limits import check_kernels, measure_errors, observe_kernels
 from rl_engine.validation.common.batch_invariance import bits_equal
 from tools.validation.models.cosmos3_layer_calibration import (
+    ADAPTER,
     LORA_TARGETS,
     TIMED_STEPS,
     WARMUP_STEPS,
     add_adapter,
     gpu_names,
+    kernel_names,
     load_trainer,
+    make_factors,
     make_scheduler,
     measure_steps,
     rotated_tensors,
@@ -50,7 +53,6 @@ from tools.validation.models.cosmos3_layer_calibration import (
 )
 
 PIPELINE = "verl_omni.pipelines.cosmos3_flow_grpo.vllm_omni_rollout_adapter.Cosmos3FlowGRPOPipeline"
-KERNELS = {"rollout": "flash_attention", "trainer": "flash_attention"}
 PACKAGES = ("torch", "vllm", "vllm-omni", "verl-omni", "diffusers", "transformers", "peft")
 PROMPTS = range(len(EDGE_T2I["cases"]))
 NO_CACHES = {"cond_cache": (None, None), "uncond_cache": (None, None)}
@@ -105,7 +107,7 @@ def sample_rollout(pipe: Any, prompt: int) -> tuple[list, list, dict[str, Any]]:
     window = ("sde_window_size", "sde_window_range", "sde_contiguous")
     # The prompts stand for four global steps of the recipe, and each step adds one to the seed.
     seed = EDGE_T2I["sde_window_seed"] + prompt
-    steps = _select_sde_steps(
+    sde_steps = _select_sde_steps(
         len(timesteps), **{name: EDGE_T2I[name] for name in window}, seed=seed
     )
     pipe.diffuse(
@@ -116,24 +118,38 @@ def sample_rollout(pipe: Any, prompt: int) -> tuple[list, list, dict[str, Any]]:
         generator=generator,
         noise_level=EDGE_T2I["noise_level"],
         sde_type=EDGE_T2I["sde_type"],
-        selected_steps=set(steps),
+        selected_steps=set(sde_steps),
         record_logprobs=True,
     )
     del pipe._predict_guided_velocity
-    return latents, velocities, {"steps": steps, **pipe._flow_grpo_trajectory}
+    return latents, velocities, {"sde_steps": sde_steps, **pipe._flow_grpo_trajectory}
 
 
-def compare_rollouts(pipe: Any, trainer: Any) -> tuple[list[dict], dict[str, torch.Tensor]]:
+def compare_rollouts(pipe: Any, trainer: Any) -> tuple[dict, dict[str, torch.Tensor]]:
     """Every step of every prompt, with a second run of both sides."""
     timesteps = make_scheduler()[1]
     rows, recorded = [], {}
+    attention: dict[str, str] = {}
     for prompt in PROMPTS:
-        latents, velocities, trajectory = sample_rollout(pipe, prompt)
-        repeated = sample_rollout(pipe, prompt)[1]
+        rollouts, replays = [], []
+
+        def replay() -> None:
+            for timestep, latent in zip(timesteps, rollouts[0][0]):
+                replays.append(
+                    [trainer_velocity(trainer, latent, timestep, prompt) for _ in range(2)]
+                )
+
+        observed = {
+            "rollout": observe_kernels(
+                lambda: rollouts.extend(sample_rollout(pipe, prompt) for _ in range(2))
+            ),
+            "trainer": observe_kernels(replay),
+        }
+        attention = attention or kernel_names(observed)
+        check_kernels(attention, observed)
+        (latents, velocities, trajectory), (_, repeated, _) = rollouts
         for step, (latent, velocity) in enumerate(zip(latents, velocities)):
-            replayed, again = (
-                trainer_velocity(trainer, latent, timesteps[step], prompt) for _ in "ab"
-            )
+            replayed, again = replays[step]
             row = {
                 "prompt": prompt,
                 "timestep": round(timesteps[step].item(), 1),
@@ -143,37 +159,34 @@ def compare_rollouts(pipe: Any, trainer: Any) -> tuple[list[dict], dict[str, tor
                 "repeat_equal": bits_equal(velocity, repeated[step])
                 and bits_equal(replayed, again),
             }
-            if step in trajectory["steps"]:
-                index = trajectory["steps"].index(step)
-                following = trajectory["all_next_latents"][:, index]
+            if step in trajectory["sde_steps"]:
+                index = trajectory["sde_steps"].index(step)
+                next_sample = trajectory["all_next_latents"][:, index]
                 recorded[f"latent.{prompt}.{step}"] = trajectory["trajectory_latents"][:, index]
-                recorded[f"next.{prompt}.{step}"] = following
+                recorded[f"next.{prompt}.{step}"] = next_sample
                 rollout = trajectory["trajectory_log_probs"][:, index]
-                replay = step_log_prob(replayed, latent, following.cuda(), step).cpu()
-                row["log_prob_difference"] = (rollout - replay).abs().item()
-                row["log_prob_equal"] = bits_equal(rollout, replay)
+                replay_log_prob = step_log_prob(replayed, latent, next_sample.cuda(), step).cpu()
+                row["log_prob_difference"] = (rollout - replay_log_prob).abs().item()
+                row["log_prob_equal"] = bits_equal(rollout, replay_log_prob)
             rows.append(row)
-    return rows, recorded
+    return {"attention": attention, "steps": rows}, recorded
 
 
-def compare_tensors(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> dict[str, float]:
-    return {
-        "tensors": len(pairs),
-        "different": sum(not bits_equal(*pair) for pair in pairs),
-        "relative_l2": max(measure_errors(*pair)[0] for pair in pairs),
-    }
+def tensor_summary(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> dict[str, float]:
+    errors = [measure_errors(*pair)[0] for pair in pairs if not bits_equal(*pair)]
+    return {"tensors": len(pairs), "different": len(errors), "relative_l2": max(errors, default=0)}
 
 
-def repeat_gradients(trainer: Any, latent: torch.Tensor, following: torch.Tensor) -> dict:
+def repeat_gradients(trainer: Any, latent: torch.Tensor, next_sample: torch.Tensor) -> dict:
     """The LoRA gradients of one trained step, computed twice."""
     factors = [value for name, value in trainer.named_parameters() if ".lora_" in name]
     timestep = make_scheduler()[1][3]
 
     def differentiate() -> tuple[torch.Tensor, ...]:
         velocity = trainer_velocity(trainer, latent, timestep, 0)
-        return torch.autograd.grad(step_log_prob(velocity, latent, following, 3).sum(), factors)
+        return torch.autograd.grad(step_log_prob(velocity, latent, next_sample, 3).sum(), factors)
 
-    return compare_tensors(list(zip(differentiate(), differentiate())))
+    return tensor_summary(list(zip(differentiate(), differentiate())))
 
 
 def operator_modules(pipe: Any, trainer: Any) -> Iterator[tuple[str, Any, Any]]:
@@ -207,12 +220,11 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
         pairs[name.split(".", 2)[-1] if name.startswith("layers.") else name].append((ours, theirs))
         return theirs
 
-    def make_comparison(name: str) -> Callable:
-        def hook(module: torch.nn.Module, args: tuple, output: torch.Tensor) -> torch.Tensor:
-            compare(f"{name}.input", args[0])
-            return compare(f"{name}.output", output)
+    def make_input_hook(name: str) -> Callable:
+        return lambda module, args: (compare(f"{name}.input", args[0]), *args[1:])
 
-        return hook
+    def make_output_hook(name: str) -> Callable:
+        return lambda module, args, output: compare(f"{name}.output", output)
 
     attention, rotated = native.dispatch_attention_fn, []
 
@@ -227,7 +239,8 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
     hooks, norms = [], {}
     for name, engine_module, module in operator_modules(pipe, trainer):
         hooks.append(module.register_forward_hook(make_recorder(name)))
-        hooks.append(engine_module.register_forward_hook(make_comparison(name)))
+        hooks.append(engine_module.register_forward_pre_hook(make_input_hook(name)))
+        hooks.append(engine_module.register_forward_hook(make_output_hook(name)))
         if name.endswith(("norm_added_q", "norm_added_k", "k_norm_und_for_gen")):
             norms[id(engine_module.weight)] = name
     tables = []
@@ -244,11 +257,11 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
     rms_norm, rotate = torch.nn.functional.rms_norm, engine._apply_rotary_pos_emb
 
     def compare_norm(value: torch.Tensor, shape: tuple, weight: torch.Tensor, eps: float) -> Any:
-        output, name = rms_norm(value, shape, weight, eps), norms.get(id(weight))
+        name = norms.get(id(weight))
         if name is None:
-            return output
-        compare(f"{name}.input", value)
-        return compare(f"{name}.output", output)
+            return rms_norm(value, shape, weight, eps)
+        value = compare(f"{name}.input", value)
+        return compare(f"{name}.output", rms_norm(value, shape, weight, eps))
 
     # The text layers rotate Q and K, then Q again with the key for the image.
     text_names = cycle([("query_und", "key_und"), (None, "key_und_for_gen")])
@@ -278,7 +291,7 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
     unused = [name for name, left in values.items() if left]
     if unused:
         raise RuntimeError(f"the engine did not run {unused}")
-    return {name: compare_tensors(found) for name, found in pairs.items()}
+    return {name: tensor_summary(found) for name, found in pairs.items()}
 
 
 @contextmanager
@@ -301,7 +314,7 @@ def align_engine(pipe: Any, trainer: Any) -> Iterator[None]:
             del module.forward
 
 
-def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, following: torch.Tensor) -> dict:
+def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, next_sample: torch.Tensor) -> dict:
     """Three alternating rounds with LoRA on. A step has both guidance branches."""
     step = 3
     timestep = make_scheduler()[1][step]
@@ -315,7 +328,7 @@ def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, following: torch.T
 
     def run_training() -> None:
         velocity = trainer_velocity(trainer, latent, timestep, 0)
-        step_log_prob(velocity, latent, following, step).sum().backward()
+        step_log_prob(velocity, latent, next_sample, step).sum().backward()
 
     elapsed, memory = defaultdict(list), defaultdict(float)
 
@@ -340,16 +353,6 @@ def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, following: torch.T
         name: {"median_ms": median(values), "peak_gib_above_start": memory[name]}
         for name, values in elapsed.items()
     }
-
-
-def check_attention(pipe: Any, trainer: Any, latent: torch.Tensor) -> None:
-    observed = {
-        "rollout": observe_kernels(lambda: sample_rollout(pipe, 0)),
-        "trainer": observe_kernels(
-            lambda: trainer_velocity(trainer, latent, make_scheduler()[1][3], 0)
-        ),
-    }
-    check_kernels(KERNELS, observed)
 
 
 def load_adapter(worker: DiffusionWorker, factors: dict[str, torch.Tensor]) -> None:
@@ -383,24 +386,24 @@ def main() -> None:
     args.folder.mkdir(parents=True)
     worker, config = load_engine(args.root)
     pipe, trainer = worker.model_runner.pipeline, load_trainer(args.root)
-    report: dict[str, Any] = {"environment": environment(), "attention": KERNELS}
+    report: dict[str, Any] = {"environment": environment()}
     protocol = {"warmup": WARMUP_STEPS, "timed": TIMED_STEPS, "rounds": 3, "compile": "eager"}
     with set_forward_context(vllm_config=worker.vllm_config, omni_diffusion_config=config):
         with torch.no_grad():
             report["base"], recorded = compare_rollouts(pipe, trainer)
             save_file(recorded, args.folder / "rollouts.safetensors")
-            latent, following = (recorded[f"{name}.0.3"].cuda() for name in ("latent", "next"))
-            check_attention(pipe, trainer, latent)
+            latent, next_sample = (recorded[f"{name}.0.3"].cuda() for name in ("latent", "next"))
             report["operators_base"] = compare_operators(pipe, trainer, latent)
-            load_adapter(worker, add_adapter(trainer))
+            factors = make_factors(trainer)
+            save_file(factors, args.folder / ADAPTER)
+            add_adapter(trainer, factors)
+            load_adapter(worker, factors)
             report["lora"], _ = compare_rollouts(pipe, trainer)
-            check_attention(pipe, trainer, latent)
             report["operators_lora"] = compare_operators(pipe, trainer, latent)
             with align_engine(pipe, trainer):
                 report["lora_aligned"], _ = compare_rollouts(pipe, trainer)
-                check_attention(pipe, trainer, latent)
-        report["lora_gradient_repeat"] = repeat_gradients(trainer, latent, following)
-        report["timing"] = protocol | {"steps": time_steps(pipe, trainer, latent, following)}
+        report["lora_gradient_repeat"] = repeat_gradients(trainer, latent, next_sample)
+        report["timing"] = protocol | {"steps": time_steps(pipe, trainer, latent, next_sample)}
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
