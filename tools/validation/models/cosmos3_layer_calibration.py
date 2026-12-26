@@ -4,7 +4,7 @@
 """Native Diffusers for one layer of Cosmos3-Edge and for the velocity, RFC #1476 row 04 (b).
 
 ``record`` turns the rollouts of ``cosmos3_native_runs.py`` into inputs. ``run`` computes them in
-BF16 and in FP32 and writes the limits. ``time`` times the layer. Both need only the inputs.
+BF16 and in FP32 and writes the limits. ``time`` times the layer.
 """
 
 import argparse
@@ -12,11 +12,12 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 from typing import Any
+from unittest.mock import patch
 
 import diffusers.models.transformers.transformer_cosmos3 as native
 import torch
@@ -125,24 +126,17 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[dict[str, torch.Tensor
 
         return hook
 
-    hooks = [
-        module.register_forward_hook(make_recorder(name))
-        for name, module in layer.named_modules()
-        if hasattr(module, "weight")
-    ]
     attention, rotated = native.dispatch_attention_fn, []
 
     def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         rotated.extend((query, key))
         return attention(query, key, *args, **kwargs)
 
-    native.dispatch_attention_fn = record_attention
-    try:
+    with ExitStack() as hooks, patch.object(native, "dispatch_attention_fn", record_attention):
+        for name, module in layer.named_modules():
+            if hasattr(module, "weight"):
+                hooks.enter_context(module.register_forward_hook(make_recorder(name)))
         yield seen
-    finally:
-        native.dispatch_attention_fn = attention
-        for hook in hooks:
-            hook.remove()
     seen |= rotated_tensors(*rotated)
 
 
@@ -206,46 +200,51 @@ def record_inputs(root: Path, folder: Path) -> None:
         )
 
 
+def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict], dict[str, str]]:
+    """The tensors of each input, and the attention kernels."""
+    model = load_trainer(root, getattr(torch, dtype))
+    timesteps = make_scheduler()[1]
+    results: dict[Path, dict[str, torch.Tensor]] = defaultdict(dict)
+
+    def run_boundaries(path: Path) -> None:
+        layer = model.layers[LAYER]
+        with record_boundaries(layer) as tensors:
+            tensors |= differentiate(layer, load_file(path))
+        results[path] |= {name: value.detach().cpu() for name, value in tensors.items()}
+
+    def run_velocity(path: Path, arm: str) -> None:
+        inputs = load_file(path)
+        timestep, prompt = timesteps[inputs["step"]], int(inputs["prompt"])
+        with torch.no_grad():
+            velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
+        results[path][f"velocity.{arm}"] = velocity.cpu()
+
+    observed = [
+        {
+            "layer": observe_kernels(lambda: run_boundaries(path)),
+            "velocity.base": observe_kernels(lambda: run_velocity(path, "base")),
+        }
+        for path in paths
+    ]
+    add_adapter(model, load_file(paths[0].with_name(ADAPTER)))
+    for path, kernels in zip(paths, observed):
+        kernels["velocity.lora"] = observe_kernels(lambda: run_velocity(path, "lora"))
+    attention = kernel_names(observed[0])
+    for kernels in observed:
+        check_kernels(attention, kernels)
+    return [results[path] for path in paths], attention
+
+
 def run_inputs(root: Path, folder: Path) -> None:
     """Everything the limits need, in BF16 and in FP32."""
     paths = sorted(folder.glob("*-inputs.safetensors"))
-    timesteps = make_scheduler()[1]
-    results: dict[tuple[Path, str], dict[str, torch.Tensor]] = defaultdict(dict)
-    attention: dict[str, dict[str, str]] = {}
+    results, attention = {}, {}
     for dtype in ("bfloat16", "float32"):
-        model = load_trainer(root, getattr(torch, dtype))
-
-        def run_layer(path: Path) -> None:
-            layer = model.layers[LAYER]
-            with record_boundaries(layer) as tensors:
-                tensors |= differentiate(layer, load_file(path))
-            results[path, dtype] |= {name: value.detach().cpu() for name, value in tensors.items()}
-
-        def run_velocity(path: Path, arm: str) -> None:
-            inputs = load_file(path)
-            timestep, prompt = timesteps[inputs["step"]], int(inputs["prompt"])
-            with torch.no_grad():
-                velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
-            results[path, dtype][f"velocity.{arm}"] = velocity.cpu()
-
-        observed = [
-            {
-                "layer": observe_kernels(lambda: run_layer(path)),
-                "velocity.base": observe_kernels(lambda: run_velocity(path, "base")),
-            }
-            for path in paths
-        ]
-        add_adapter(model, load_file(folder / ADAPTER))
-        for path, kernels in zip(paths, observed):
-            kernels["velocity.lora"] = observe_kernels(lambda: run_velocity(path, "lora"))
-        attention[dtype] = kernel_names(observed[0])
-        for kernels in observed:
-            check_kernels(attention[dtype], kernels)
-    for (path, dtype), tensors in results.items():
-        contiguous = {name: value.contiguous() for name, value in tensors.items()}
-        save_file(contiguous, folder / path.name.replace("inputs", dtype))
-    pairs = ((results[path, "bfloat16"], results[path, "float32"]) for path in paths)
-    limits, invalid = calibrate(pairs)
+        results[dtype], attention[dtype] = run_precision(root, paths, dtype)
+        for path, tensors in zip(paths, results[dtype]):
+            contiguous = {name: value.contiguous() for name, value in tensors.items()}
+            save_file(contiguous, folder / path.name.replace("inputs", dtype))
+    limits, invalid = calibrate(zip(results["bfloat16"], results["float32"]))
     report = {**gpu_names(), "attention": attention, "invalid": invalid}
     lines = [f'  "{name}": {json.dumps(value, allow_nan=False)}' for name, value in report.items()]
     entries = [f'    "{name}": {json.dumps(limit)}' for name, limit in sorted(limits.items())]

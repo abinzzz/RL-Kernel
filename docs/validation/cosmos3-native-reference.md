@@ -19,9 +19,10 @@ python -m tools.validation.models.cosmos3_layer_calibration time ROOT FOLDER
 ```
 
 On another GPU model, take `*-inputs.safetensors` and `adapter.safetensors` from
-[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/a390b8a73d0230fe5ff16c20b89a4fee1554b322)
+[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/4d0199d90e24ce14f944f52821e694fb83288097)
 and repeat only `run`. It writes `limits.json` for that GPU. Do not record the inputs again: limits
-of the gradients differed by up to a factor of 2.2 between three recordings.
+of the gradients differed by up to a factor of 2.2 between three recordings, and by less than 0.1 %
+between two runs on the same inputs.
 
 ## Native runs
 
@@ -49,8 +50,8 @@ steps, three for each prompt.
 
 Each operator of the engine also ran on the inputs that it has in the trainer, for prompt 0 at
 timestep 900, in both guidance branches and all layers. Both sides calculate the rotary tables in
-BF16, the engine one for the text and one for the image, the trainer one for both. The tables and all
-operators have equal bits, except:
+FP32 and round them to BF16, the engine one for the text and one for the image, the trainer one for
+both. The tables, all operators and the guidance have equal bits, except:
 
 | Operator | Rollout | Trainer | Largest relative L2 |
 | --- | --- | --- | ---: |
@@ -64,7 +65,7 @@ Splitting the operations of one side so that both round at the same points is th
 
 **Repeat.** A second run gives equal bits for all velocities. The gradients do not repeat: the
 backward of the flash kernel changes the gradient of Q between two equal calls. After one trained
-step, 218 of 224 LoRA gradients differ, by up to 2.7 % in relative L2. The math kernel repeats.
+step, 218 of 224 LoRA gradients differ, by up to 2.5 % in relative L2. The math kernel repeats.
 
 ## Timing protocol
 
@@ -74,11 +75,11 @@ ratio of medians within one job.
 
 | Arm | Median | Peak memory above the start |
 | --- | ---: | ---: |
-| Rollout step | 45.41 ms | 0.014 GiB |
-| Rollout step, aligned | 48.32 ms, 1.06 × | 0.014 GiB |
-| Rollout step that fills the text cache | 80.75 ms | 0.022 GiB |
-| Forward and backward of one trained step, with gradient checkpointing | 424.23 ms | 0.266 GiB |
-| Optimizer step on the adapter | 4.00 ms | 0.287 GiB |
+| Rollout step | 46.99 ms | 0.014 GiB |
+| Rollout step, aligned | 49.74 ms, 1.06 × | 0.014 GiB |
+| Rollout step that fills the text cache | 83.82 ms | 0.022 GiB |
+| Forward and backward of one trained step, with gradient checkpointing | 430.41 ms | 0.266 GiB |
+| Optimizer step on the adapter | 4.04 ms | 0.287 GiB |
 
 The layer alone, forward and backward, takes 4.0 to 7.2 ms. The value is stable within a process and
 changes between processes, so time a strict layer in the same process as the native one.

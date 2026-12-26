@@ -177,16 +177,23 @@ def tensor_summary(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> dict[str, 
     return {"tensors": len(pairs), "different": len(errors), "relative_l2": max(errors, default=0)}
 
 
-def repeat_gradients(trainer: Any, latent: torch.Tensor, next_sample: torch.Tensor) -> dict:
+def repeat_gradients(
+    trainer: Any, latent: torch.Tensor, next_sample: torch.Tensor, attention: dict[str, str]
+) -> dict:
     """The LoRA gradients of one trained step, computed twice."""
     factors = [value for name, value in trainer.named_parameters() if ".lora_" in name]
     timestep = make_scheduler()[1][3]
 
-    def differentiate() -> tuple[torch.Tensor, ...]:
-        velocity = trainer_velocity(trainer, latent, timestep, 0)
-        return torch.autograd.grad(step_log_prob(velocity, latent, next_sample, 3).sum(), factors)
+    found = []
 
-    return tensor_summary(list(zip(differentiate(), differentiate())))
+    def differentiate() -> None:
+        velocity = trainer_velocity(trainer, latent, timestep, 0)
+        log_prob = step_log_prob(velocity, latent, next_sample, 3)
+        found.append(torch.autograd.grad(log_prob.sum(), factors))
+
+    for _ in range(2):
+        check_kernels(attention, {"trainer": observe_kernels(differentiate)})
+    return tensor_summary(list(zip(*found)))
 
 
 def operator_modules(pipe: Any, trainer: Any) -> Iterator[tuple[str, Any, Any]]:
@@ -199,7 +206,9 @@ def operator_modules(pipe: Any, trainer: Any) -> Iterator[tuple[str, Any, Any]]:
             yield name, pipe.get_submodule(engine_name.removesuffix(".weight")), module
 
 
-def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str, dict]:
+def compare_operators(
+    pipe: Any, trainer: Any, latent: torch.Tensor, attention: dict[str, str]
+) -> dict[str, dict]:
     """Each operator of the engine on the values of the trainer, over all layers."""
     timestep = make_scheduler()[1][3]
     # The values of the trainer in the order of its calls, and the pairs of both sides.
@@ -226,7 +235,7 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
     def make_output_hook(name: str) -> Callable:
         return lambda module, args, output: compare(f"{name}.output", output)
 
-    attention, rotated = native.dispatch_attention_fn, []
+    dispatch, rotated = native.dispatch_attention_fn, []
 
     def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         rotated.extend((query, key))
@@ -234,7 +243,7 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
             for name, value in rotated_tensors(*rotated).items():
                 values[name].append(value)
             rotated.clear()
-        return attention(query, key, *args, **kwargs)
+        return dispatch(query, key, *args, **kwargs)
 
     hooks, norms = [], {}
     for name, engine_module, module in operator_modules(pipe, trainer):
@@ -273,16 +282,22 @@ def compare_operators(pipe: Any, trainer: Any, latent: torch.Tensor) -> dict[str
     def compare_image(*args: torch.Tensor) -> tuple:
         return tuple(map(compare, ("query_gen", "key_gen"), rotate(*args)))
 
+    def run_trainer() -> None:
+        values["velocity"].append(trainer_velocity(trainer, latent, timestep, 0))
+
+    def run_engine() -> None:
+        inputs = rollout_inputs(0) | {"full_latents": latent, "timestep": timestep}
+        compare("velocity", pipe._predict_guided_velocity(**inputs, **NO_CACHES)[0])
+
     with patch.object(native, "dispatch_attention_fn", record_attention):
-        trainer_velocity(trainer, latent, timestep, 0)
+        observed = {"trainer": observe_kernels(run_trainer)}
     with (
         patch.object(torch.nn.functional, "rms_norm", compare_norm),
         patch.object(edge_engine, "_apply_rotary_pos_emb", compare_text),
         patch.object(engine, "_apply_rotary_pos_emb", compare_image),
     ):
-        pipe._predict_guided_velocity(
-            full_latents=latent, timestep=timestep, **rollout_inputs(0), **NO_CACHES
-        )
+        observed["rollout"] = observe_kernels(run_engine)
+    check_kernels(attention, observed)
     for hook in hooks:
         hook.remove()
     # The engine has one table for the text and one for the image.
@@ -356,7 +371,6 @@ def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, next_sample: torch
 
 
 def load_adapter(worker: DiffusionWorker, factors: dict[str, torch.Tensor]) -> None:
-    """The way of a weight update in VeRL-Omni."""
     config = {"r": 64, "lora_alpha": 64, "target_modules": LORA_TARGETS, "peft_type": "LORA"}
     factors, config = worker.model_runner.pipeline.map_lora_update_to_engine(factors, config)
     with TemporaryDirectory() as folder:
@@ -393,16 +407,22 @@ def main() -> None:
             report["base"], recorded = compare_rollouts(pipe, trainer)
             save_file(recorded, args.folder / "rollouts.safetensors")
             latent, next_sample = (recorded[f"{name}.0.3"].cuda() for name in ("latent", "next"))
-            report["operators_base"] = compare_operators(pipe, trainer, latent)
+            report["operators_base"] = compare_operators(
+                pipe, trainer, latent, report["base"]["attention"]
+            )
             factors = make_factors(trainer)
             save_file(factors, args.folder / ADAPTER)
             add_adapter(trainer, factors)
             load_adapter(worker, factors)
-            report["lora"], _ = compare_rollouts(pipe, trainer)
-            report["operators_lora"] = compare_operators(pipe, trainer, latent)
+            report["lora"] = compare_rollouts(pipe, trainer)[0]
+            report["operators_lora"] = compare_operators(
+                pipe, trainer, latent, report["lora"]["attention"]
+            )
             with align_engine(pipe, trainer):
-                report["lora_aligned"], _ = compare_rollouts(pipe, trainer)
-        report["lora_gradient_repeat"] = repeat_gradients(trainer, latent, next_sample)
+                report["lora_aligned"] = compare_rollouts(pipe, trainer)[0]
+        report["lora_gradient_repeat"] = repeat_gradients(
+            trainer, latent, next_sample, report["lora"]["attention"]
+        )
         report["timing"] = protocol | {"steps": time_steps(pipe, trainer, latent, next_sample)}
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
 
