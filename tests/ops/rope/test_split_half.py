@@ -78,9 +78,13 @@ def test_accuracy():
     assert (dx != x.grad.bfloat16()).double().mean() <= 0.01
 
 
-def test_second_derivative():
-    """The operator rejects a second backward through the input gradient."""
+def test_rejected_calls():
+    """Duplicated halves as in Diffusers, a table for other tokens and a second derivative."""
     x, cos, sin = make_inputs(4)
+    with pytest.raises(ValueError, match=r"^table \(4, 128\) does not fit \(4, 16, 128\)$"):
+        SplitHalfOp()(x, cos.repeat(1, 2), sin.repeat(1, 2))
+    with pytest.raises(ValueError, match=r"^table \(4, 64\) does not fit \(3, 16, 128\)$"):
+        SplitHalfOp()(x[1:], cos, sin)
     x.requires_grad_()
     grad = torch.ones_like(x, requires_grad=True)
     (dx,) = torch.autograd.grad(SplitHalfOp()(x, cos, sin), x, grad, create_graph=True)
@@ -109,16 +113,8 @@ def test_other_device(monkeypatch):
             return kernel[grid]
 
     monkeypatch.setattr(split_half, "_split_half_kernel", Recorder())
-    x, cos, sin = (value.to("cuda:1") for value in make_inputs(293))
+    with torch.cuda.device(1):
+        x, cos, sin = make_inputs(293)
     with torch.cuda.device(0):
         run_backward(x, cos, sin, x)
     assert devices == [1, 1]
-
-
-def test_wrong_table():
-    """A table with duplicated halves, as in Diffusers, or for other tokens is rejected."""
-    x, cos, sin = make_inputs(4)
-    with pytest.raises(ValueError, match=r"^table \(4, 128\) does not fit \(4, 16, 128\)$"):
-        SplitHalfOp()(x, cos.repeat(1, 2), sin.repeat(1, 2))
-    with pytest.raises(ValueError, match=r"^table \(4, 64\) does not fit \(3, 16, 128\)$"):
-        SplitHalfOp()(x[1:], cos, sin)

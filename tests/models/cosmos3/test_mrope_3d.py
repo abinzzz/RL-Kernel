@@ -11,12 +11,7 @@ from rl_engine.models.cosmos3.mrope_3d import mrope_positions, mrope_table
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 EDGE_THETA, NANO_THETA = 100_000_000, 5_000_000
-DEVICES = [
-    "cpu",
-    pytest.param(
-        "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-    ),
-]
+DEVICES = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
 
 
 def upstream_positions(num_text, grid, fps):
@@ -84,25 +79,20 @@ def test_table(theta, device):
         assert all(map(bits_equal, mrope_table(other, theta), mrope_table(other.float(), theta)))
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_torch_defaults(device):
-    """A trainer that builds its model in BF16 on the GPU gets the same table."""
-    positions = mrope_positions(37, (6, 9, 20), 30.0)
+def test_other_tables():
+    """A BF16 default dtype on any device changes nothing. Wrong positions change the BF16 table."""
+    grid = (6, 9, 20)
+    positions = mrope_positions(37, grid, 30.0)
     table = mrope_table(positions, EDGE_THETA)
     torch.set_default_dtype(torch.bfloat16)
     try:
-        with torch.device(device):
-            changed = mrope_table(positions, EDGE_THETA)
+        for device in DEVICES:
+            with torch.device(device):
+                changed = mrope_table(positions, EDGE_THETA)
+            assert all(map(bits_equal, changed, table))
     finally:
         torch.set_default_dtype(torch.float32)
-    assert all(map(bits_equal, changed, table))
-
-
-def test_wrong_positions():
-    """Swapped height and width, and frames without their rate, change the table."""
-    grid = (6, 9, 20)
-    positions = mrope_positions(37, grid, 30.0)
-    cos, _ = mrope_table(positions, EDGE_THETA)
+    cos = table[0].bfloat16()
+    # Swapped height and width, and frames without their rate.
     for wrong in (positions[[0, 2, 1]], mrope_positions(37, grid)):
-        changed, _ = mrope_table(wrong, EDGE_THETA)
-        assert not torch.equal(changed.bfloat16(), cos.bfloat16())
+        assert not torch.equal(mrope_table(wrong, EDGE_THETA)[0].bfloat16(), cos)
