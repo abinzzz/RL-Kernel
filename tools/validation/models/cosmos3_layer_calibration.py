@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Native Diffusers for one layer of Cosmos3-Edge and for the velocity, RFC #1476 row 04 (b).
+
+``record`` turns the rollouts of ``cosmos3_native_runs.py`` into inputs. ``run`` computes them in
+BF16 and in FP32 and writes the limits. ``time`` times the layer. Both need only the inputs.
+"""
+
+import argparse
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from statistics import median
+from time import perf_counter
+from typing import Any
+
+import diffusers.models.transformers.transformer_cosmos3 as native
+import torch
+from diffusers import Cosmos3OmniTransformer
+from peft import LoraConfig
+from safetensors.torch import load_file, save_file
+from verl_omni.pipelines.cosmos3_flow_grpo.common import configure_cosmos3_scheduler
+from verl_omni.pipelines.cosmos3_flow_grpo.diffusers_training_adapter import Cosmos3FlowGRPO
+from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+
+from rl_engine.models.cosmos3.checkpoint_identity import EDGE_T2I, verify_snapshot
+from rl_engine.models.cosmos3.native_limits import native_limits
+
+LAYER = 14
+LORA_TARGETS = ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]
+TABLES = ("cos_und", "sin_und", "cos_gen", "sin_gen")
+WARMUP_STEPS, TIMED_STEPS = 5, 20
+
+
+def load_trainer(root: Path, dtype: torch.dtype = torch.bfloat16) -> Cosmos3OmniTransformer:
+    model = Cosmos3OmniTransformer.from_pretrained(root / "transformer", torch_dtype=dtype)
+    return model.cuda().requires_grad_(False)
+
+
+def add_adapter(model: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
+    """The fixed LoRA adapter: rank 64, scale 1, FP32 factors that are both nonzero."""
+    model.add_adapter(LoraConfig(r=64, lora_alpha=64, target_modules=LORA_TARGETS))
+    generator = torch.Generator().manual_seed(1)
+    factors = {}
+    for name, parameter in model.named_parameters():
+        if ".lora_" in name:
+            scale = 1e-3 if ".lora_B." in name else 1 / 64
+            value = torch.randn(parameter.shape, generator=generator) * scale
+            parameter.data = value.cuda()
+            factors[name.replace(".default", "")] = value
+    return factors
+
+
+def make_scheduler() -> tuple[FlowMatchSDEDiscreteScheduler, torch.Tensor]:
+    scheduler = FlowMatchSDEDiscreteScheduler()
+    steps, shift = EDGE_T2I["num_inference_steps"], EDGE_T2I["flow_shift"]
+    return scheduler, configure_cosmos3_scheduler(scheduler, steps, shift, device="cuda")[1]
+
+
+def trainer_velocity(
+    model: Any, latent: torch.Tensor, timestep: torch.Tensor, prompt: int
+) -> torch.Tensor:
+    """The guided forward of the trainer in VeRL-Omni."""
+    return Cosmos3FlowGRPO._predict_single_sample(
+        model,
+        model.config,
+        sample_x_gen=latent,
+        sample_reference=None,
+        timestep=timestep,
+        cond_ids=torch.tensor(EDGE_T2I["cases"][prompt]["token_ids"], device="cuda"),
+        uncond_ids=torch.tensor(EDGE_T2I["negative_token_ids"], device="cuda"),
+        is_i2v=False,
+        fps=24.0,
+        guidance_scale=EDGE_T2I["guidance_scale"],
+        guidance_interval=tuple(EDGE_T2I["guidance_interval"]),
+        model_dtype=model.proj_in.weight.dtype,
+    )
+
+
+def step_log_prob(
+    velocity: torch.Tensor, latent: torch.Tensor, following: torch.Tensor, step: int
+) -> torch.Tensor:
+    scheduler, times = make_scheduler()
+    return scheduler.sample_previous_step(
+        sample=latent,
+        model_output=velocity,
+        timestep=times[step : step + 1],
+        prev_sample=following,
+        noise_level=EDGE_T2I["noise_level"],
+        sde_type=EDGE_T2I["sde_type"],
+    )[1]
+
+
+@contextmanager
+def recorded_boundaries(layer: torch.nn.Module) -> Iterator[dict[str, torch.Tensor]]:
+    """Output of every operator of the layer. A sum or product is the input of the next module."""
+    seen: dict[str, torch.Tensor] = {}
+
+    def keep(name: str) -> Callable:
+        def hook(module: torch.nn.Module, args: tuple, output: torch.Tensor) -> None:
+            seen[f"{name}.output"] = output.detach()
+            if name.endswith(("_out", "down_proj")) or name.startswith("post_attention"):
+                seen[f"{name}.input"] = args[0].detach()
+
+        return hook
+
+    hooks = [
+        module.register_forward_hook(keep(name))
+        for name, module in layer.named_modules()
+        if hasattr(module, "weight")
+    ]
+    attention, towers = native.dispatch_attention_fn, iter(("und", "gen"))
+
+    def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        tower = next(towers)
+        seen[f"self_attn.query_{tower}"], seen[f"self_attn.key_{tower}"] = query, key
+        return attention(query, key, *args, **kwargs)
+
+    native.dispatch_attention_fn = record_attention
+    try:
+        yield seen
+    finally:
+        native.dispatch_attention_fn = attention
+        for hook in hooks:
+            hook.remove()
+
+
+def run_layer(layer: torch.nn.Module, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Outputs, and the gradients of the inputs and of all weights."""
+    layer.requires_grad_(True)
+    dtype = layer.input_layernorm.weight.dtype
+    moved = {name: value.to("cuda", dtype) for name, value in inputs.items()}
+    leaves = {name: moved[name].requires_grad_() for name in ("und", "gen")}
+    outputs = layer(*leaves.values(), tuple(moved[name] for name in TABLES))
+    leaves |= layer.named_parameters()
+    grads = torch.autograd.grad(outputs, leaves.values(), [moved["grad_und"], moved["grad_gen"]])
+    found = {f"grad.{name}": grad for name, grad in zip(leaves, grads)}
+    return found | dict(zip(("output_und", "output_gen"), outputs))
+
+
+def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step: int) -> dict:
+    """What the layer gets for the prompt, and the gradient of the log-probability at its output."""
+    latent = rollout[f"latent.{prompt}.{step}"].cuda()
+    inputs, outputs = [], []
+
+    def start(module: torch.nn.Module, args: tuple) -> tuple:
+        *hidden, table = args
+        inputs.append(dict(zip(("und", "gen", *TABLES), (*hidden, *table))))
+        return *(value.detach().requires_grad_() for value in hidden), table
+
+    layer = model.layers[LAYER]
+    hooks = (
+        layer.register_forward_pre_hook(start),
+        layer.register_forward_hook(lambda module, args, output: outputs.append(output)),
+    )
+    velocity = trainer_velocity(model, latent, make_scheduler()[1][step], prompt)
+    for hook in hooks:
+        hook.remove()
+    log_prob = step_log_prob(velocity, latent, rollout[f"next.{prompt}.{step}"].cuda(), step)
+    # The first of the two guidance branches has the prompt.
+    grads = torch.autograd.grad(log_prob.sum(), outputs[0])
+    recorded = inputs[0] | dict(zip(("grad_und", "grad_gen"), grads))
+    recorded |= {"latent": latent, "prompt": torch.tensor(prompt), "step": torch.tensor(step)}
+    return {name: value.detach().cpu().contiguous() for name, value in recorded.items()}
+
+
+def record_inputs(root: Path, folder: Path) -> None:
+    """Every other trained step of the rollouts, which covers all prompts."""
+    model = load_trainer(root)
+    rollout = load_file(folder / "rollouts.safetensors")
+    names = sorted(name for name in rollout if name.startswith("latent."))[::2]
+    for index, name in enumerate(names):
+        prompt, step = map(int, name.split(".")[1:])
+        save_file(
+            record_input(model, rollout, prompt, step), folder / f"{index}-inputs.safetensors"
+        )
+
+
+def run_inputs(root: Path, folder: Path) -> None:
+    """Everything the limits need, in BF16 and in FP32."""
+    paths = sorted(folder.glob("*-inputs.safetensors"))
+    times = make_scheduler()[1]
+    results: dict[tuple[Path, str], dict[str, torch.Tensor]] = {}
+    for dtype in ("bfloat16", "float32"):
+        model = load_trainer(root, getattr(torch, dtype))
+        layer = model.layers[LAYER]
+        for path in paths:
+            with recorded_boundaries(layer) as tensors:
+                tensors |= run_layer(layer, load_file(path))
+            results[path, dtype] = {name: value.detach().cpu() for name, value in tensors.items()}
+        for arm in ("base", "lora"):
+            if arm == "lora":
+                add_adapter(model)
+            for path in paths:
+                inputs = load_file(path)
+                timestep, prompt = times[inputs["step"]], int(inputs["prompt"])
+                with torch.no_grad():
+                    velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
+                results[path, dtype][f"velocity.{arm}"] = velocity.cpu()
+        del model, layer
+    for (path, dtype), tensors in results.items():
+        contiguous = {name: value.contiguous() for name, value in tensors.items()}
+        save_file(contiguous, folder / path.name.replace("inputs", dtype))
+    limits = native_limits((results[path, "bfloat16"], results[path, "float32"]) for path in paths)
+    lines = [f'  "{name}": {json.dumps(limit)}' for name, limit in sorted(limits.items())]
+    (folder / "limits.json").write_text("{\n" + ",\n".join(lines) + "\n}\n")
+    files = sorted(folder.glob("*.safetensors"))
+    digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+    (folder / "digests.json").write_text(json.dumps(digests, indent=2) + "\n")
+
+
+def step_times(run: Callable[[], object]) -> list[float]:
+    """Milliseconds of the timed steps, after the warm-up steps."""
+    elapsed = []
+    for _ in range(WARMUP_STEPS + TIMED_STEPS):
+        torch.cuda.synchronize()
+        start = perf_counter()
+        run()
+        torch.cuda.synchronize()
+        elapsed.append(1e3 * (perf_counter() - start))
+    return elapsed[WARMUP_STEPS:]
+
+
+def time_layer(root: Path, folder: Path) -> None:
+    layer = load_trainer(root).layers[LAYER]
+    inputs = load_file(folder / "0-inputs.safetensors", device="cuda")
+    elapsed = [value for _ in range(3) for value in step_times(lambda: run_layer(layer, inputs))]
+    print(f"forward and backward of layer {LAYER}: {median(elapsed):.2f} ms")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = {"record": record_inputs, "run": run_inputs, "time": time_layer}
+    parser.add_argument("command", choices=commands)
+    parser.add_argument("root", type=Path, help="snapshot of the pinned Edge release")
+    parser.add_argument("folder", type=Path, help="directory of the recorded files")
+    args = parser.parse_args()
+    verify_snapshot(args.root)
+    commands[args.command](args.root, args.folder)
+
+
+if __name__ == "__main__":
+    main()
