@@ -47,7 +47,6 @@ def settings(request):
 
 
 def make_readbacks(profile, text_cache=True):
-    readbacks = []
     for operator, dtype, *shapes in CALLS:
         for shape in shapes:
             state = OperatorState(
@@ -59,14 +58,13 @@ def make_readbacks(profile, text_cache=True):
                 compiled=profile.compiled,
                 text_cache=text_cache,
             )
-            readbacks.append(OperatorReadback(operator, state, state, fallback=False))
-    return readbacks
+            yield OperatorReadback(operator, state, state, fallback=False)
 
 
 def make_changed_readbacks(profile, operator, requested=None, actual=None, fallback=False):
     """A strict run in which the first call of one operator differs."""
-    readbacks = make_readbacks(profile)
-    index = [readback.operator for readback in readbacks].index(operator)
+    readbacks = list(make_readbacks(profile))
+    index = next(i for i, readback in enumerate(readbacks) if readback.operator == operator)
     state = readbacks[index].actual
     readbacks[index] = OperatorReadback(
         operator, replace(state, **requested or {}), replace(state, **actual or {}), fallback
