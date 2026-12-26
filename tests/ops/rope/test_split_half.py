@@ -57,6 +57,11 @@ def test_accuracy():
     x, cos, sin = make_inputs(293)
     grad = x.flip(0)
     output, dx = run_backward(x, cos, sin, grad)
+    # Every input can be a view with other strides.
+    views = [value.transpose(0, 1).contiguous().transpose(0, 1) for value in (x, cos, sin, grad)]
+    assert not any(view.is_contiguous() for view in views)
+    assert all(map(bits_equal, run_backward(*views), (output, dx)))
+
     x = x.double().requires_grad_()
     cos, sin = cos.bfloat16().double()[:, None], sin.bfloat16().double()[:, None]
     first, second = x.chunk(2, dim=-1)
@@ -91,15 +96,6 @@ def test_token_counts():
     for tokens in (slice(0, 1), slice(5, 12), slice(100, 1100)):
         part = run_backward(*(value[tokens] for value in inputs))
         assert all(bits_equal(value, whole[tokens]) for value, whole in zip(part, full))
-
-
-def test_strided_inputs():
-    """Every input can be a view with other strides."""
-    x, cos, sin = make_inputs(293)
-    inputs = x, cos, sin, x.flip(1)
-    views = [value.transpose(0, 1).contiguous().transpose(0, 1) for value in inputs]
-    assert not any(view.is_contiguous() for view in views)
-    assert all(map(bits_equal, run_backward(*views), run_backward(*inputs)))
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
