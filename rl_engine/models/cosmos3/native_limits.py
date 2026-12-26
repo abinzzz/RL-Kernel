@@ -3,20 +3,21 @@
 
 """Limits against native Diffusers, and the attention kernels of a comparison, RFC #1476 row 04."""
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 import torch
-from torch.profiler import ProfilerActivity, profile
+from torch.profiler import profile
 
 Tensors = Mapping[str, torch.Tensor]
+Errors = dict[str, tuple[float, float]]
 
 
-def tensor_errors(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float, float]:
+def measure_errors(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float, float]:
     """Relative L2 error, and largest error divided by the RMS of the reference."""
     if actual.shape != reference.shape:
         raise ValueError(f"shape {tuple(actual.shape)}, reference {tuple(reference.shape)}")
     reference = reference.double()
-    difference = actual.double() - reference
+    difference = actual - reference
     if not reference.any():
         # Only another zero tensor matches.
         error = float("inf") if difference.any() else 0.0
@@ -26,33 +27,38 @@ def tensor_errors(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float,
     return (difference.norm() / norm).item(), (difference.abs().max() / rms).item()
 
 
-def native_limits(runs: Iterable[tuple[Tensors, Tensors]]) -> dict[str, tuple[float, float]]:
-    """Twice the largest errors between BF16 and FP32 over the recorded inputs, for each tensor."""
-    limits: dict[str, tuple[float, float]] = {}
+def calibrate(runs: Iterable[tuple[Tensors, Tensors]]) -> tuple[Errors, Errors]:
+    """Limits, twice the largest errors of BF16 against FP32 over the recorded inputs.
+
+    A relative L2 limit of 1 is not valid. The second result has the errors of these tensors.
+    """
+    largest: Errors = {}
     for bf16, fp32 in runs:
-        if bf16.keys() != fp32.keys() or limits and limits.keys() != bf16.keys():
+        if bf16.keys() != fp32.keys() or largest and largest.keys() != bf16.keys():
             raise ValueError("the recorded runs have different tensors")
         for name, reference in fp32.items():
-            errors = tensor_errors(bf16[name], reference)
-            largest = limits.get(name, (0.0, 0.0))
-            limits[name] = max(largest[0], 2 * errors[0]), max(largest[1], 2 * errors[1])
-    return limits
+            relative, maximum = measure_errors(bf16[name], reference)
+            seen = largest.get(name, (0, 0))
+            largest[name] = max(seen[0], relative), max(seen[1], maximum)
+    invalid = {name: errors for name, errors in largest.items() if errors[0] >= 0.5}
+    limits = {name: (2 * a, 2 * b) for name, (a, b) in largest.items() if name not in invalid}
+    return limits, invalid
 
 
-def attention_kernels(run: Callable[[], object]) -> set[str]:
-    """The kernels that PyTorch SDPA starts during a run."""
-    with profile(activities=[ProfilerActivity.CPU]) as events:
+def observe_kernels(run: Callable[[], object]) -> set[str]:
+    """The kernels that PyTorch SDPA starts in the forward passes of a run."""
+    with profile() as events:
         run()
     prefix = "aten::_scaled_dot_product_"
     return {
         event.key.removeprefix(prefix)
         for event in events.key_averages()
-        if event.key.startswith(prefix)
+        if event.key.startswith(prefix) and not event.key.endswith("_backward")
     }
 
 
-def check_kernels(recorded: Mapping[str, str], observed: Mapping[str, Collection[str]]) -> None:
+def check_kernels(recorded: Mapping[str, str], observed: Mapping[str, set[str]]) -> None:
     """A comparison records the attention kernel of each side."""
     for side, kernels in observed.items():
-        if set(kernels) != {recorded.get(side)}:
+        if kernels != {recorded.get(side)}:
             raise ValueError(f"{side}: {sorted(kernels)} ran, recorded {recorded.get(side)}")
