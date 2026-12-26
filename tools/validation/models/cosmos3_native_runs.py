@@ -94,13 +94,10 @@ def sample_rollout(pipe: Any, prompt: int) -> tuple[list, list, dict[str, Any]]:
 
     pipe._predict_guided_velocity = record
     scheduler, times = make_scheduler()
-    steps = _select_sde_steps(
-        len(times),
-        sde_window_size=3,
-        sde_window_range=[2, 9],
-        sde_contiguous=False,
-        seed=42 + prompt,  # each optimizer step of the recipe adds one
-    )
+    window = ("sde_window_size", "sde_window_range", "sde_contiguous")
+    # The recipe adds one to the seed after each optimizer step.
+    seed = EDGE_T2I["sde_window_seed"] + prompt
+    steps = _select_sde_steps(len(times), **{name: EDGE_T2I[name] for name in window}, seed=seed)
     pipe.diffuse(
         torch.randn(1, *EDGE_T2I["latent_shape"], generator=generator, device="cuda"),
         times,
