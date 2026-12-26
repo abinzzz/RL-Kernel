@@ -55,10 +55,9 @@ def upstream_table(positions, theta):
     ],
 )
 def test_positions(num_text, grid, fps):
-    positions = mrope_positions(num_text, grid, fps)
+    rate = () if fps == 24 else (fps,)  # 24 is the default
+    positions = mrope_positions(num_text, grid, *rate)
     assert bits_equal(positions, upstream_positions(num_text, grid, fps).float())
-    if fps == 24:
-        assert bits_equal(mrope_positions(num_text, grid), positions)
 
 
 @pytest.mark.parametrize("device", DEVICES)

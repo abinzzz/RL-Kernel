@@ -81,9 +81,13 @@ def test_accuracy():
 def test_rejected_calls():
     """Duplicated halves as in Diffusers, a table for other tokens and a second derivative."""
     x, cos, sin = make_inputs(4)
-    with pytest.raises(ValueError, match=r"^table \(4, 128\) does not fit \(4, 16, 128\)$"):
+    with pytest.raises(
+        ValueError, match=r"^SplitHalfOp: table \(4, 128\) does not fit \(4, 16, 128\)$"
+    ):
         SplitHalfOp()(x, cos.repeat(1, 2), sin.repeat(1, 2))
-    with pytest.raises(ValueError, match=r"^table \(4, 64\) does not fit \(3, 16, 128\)$"):
+    with pytest.raises(
+        ValueError, match=r"^SplitHalfOp: table \(4, 64\) does not fit \(3, 16, 128\)$"
+    ):
         SplitHalfOp()(x[1:], cos, sin)
     x.requires_grad_()
     grad = torch.ones_like(x, requires_grad=True)
